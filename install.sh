@@ -6,7 +6,11 @@
 #   bash install.sh            # interactive menu
 #   bash install.sh steam      # install Steam
 #   bash install.sh osu        # install osu!
+#   bash install.sh osu-fallback   # osu! without FUSE (if it closes on launch)
 #   bash install.sh both       # install both
+#   bash install.sh uninstall-osu [-y] [--purge]
+#                              # remove all osu!/lazer installs in $HOME
+#                              # (--purge also deletes beatmaps/skins/scores)
 
 set -euo pipefail
 
@@ -146,9 +150,13 @@ install_steam() {
 }
 
 # ---------- osu! ----------
+# install_osu [normal|fallback]
+#   normal   - runs the AppImage directly (needs FUSE 2)
+#   fallback - always uses extract-and-run (no FUSE needed, slower start)
 install_osu() {
+  local mode="${1:-normal}"
   mkdirs
-  info "Installing osu!(lazer) AppImage"
+  info "Installing osu!(lazer) AppImage ($mode mode)"
   local dir="$DATA_DIR/osu-lazer"
   mkdir -p "$dir"
   download "$OSU_APPIMAGE_URL" "$dir/osu.AppImage.part"
@@ -156,19 +164,10 @@ install_osu() {
   chmod +x "$dir/osu.AppImage"
   download "$OSU_ICON_URL" "$ICON_DIR/osu-lazer.png" 2>/dev/null || warn "Icon download failed (harmless)."
 
-  # Fall back to extract-and-run when FUSE isn't available (common without root)
-  { printf '#!/usr/bin/env bash\nAPPIMAGE="%s/osu.AppImage"\n' "$dir"
-    cat <<'EOF'
-# Use FUSE only if /dev/fuse, fusermount AND libfuse.so.2 all exist; otherwise extract-and-run.
-has_fuse2() {
-  [ -e /dev/fuse ] || return 1
-  command -v fusermount >/dev/null 2>&1 || command -v fusermount3 >/dev/null 2>&1 || return 1
-  { /sbin/ldconfig -p 2>/dev/null || ldconfig -p 2>/dev/null; } | grep -q 'libfuse\.so\.2' && return 0
-  ls /usr/lib*/libfuse.so.2* /lib*/libfuse.so.2* /usr/lib/*/libfuse.so.2* >/dev/null 2>&1
-}
-has_fuse2 || export APPIMAGE_EXTRACT_AND_RUN=1
-exec "$APPIMAGE" "$@"
-EOF
+  {
+    echo '#!/usr/bin/env bash'
+    [ "$mode" = fallback ] && echo 'export APPIMAGE_EXTRACT_AND_RUN=1'
+    printf 'exec "%s/osu.AppImage" "$@"\n' "$dir"
   } > "$BIN_DIR/osu"
   chmod +x "$BIN_DIR/osu"
 
@@ -185,40 +184,123 @@ MimeType=application/x-osu-beatmap-archive;application/x-osu-skin-archive;x-sche
 StartupWMClass=osu!
 EOF
   refresh_menu
-  ok "osu! installed. Run: osu (it updates itself)"
+  ok "osu! installed ($mode). Run: osu"
+  [ "$mode" = normal ] && info "If it closes instantly, re-run and pick 'osu! (fallback)'."
+  return 0
+}
+
+# ---------- osu! uninstall ----------
+ask_yn() { # prompt -> 0 if yes. No terminal = no.
+  local a=""
+  { : < /dev/tty; } 2>/dev/null || return 1
+  printf '%s [y/N]: ' "$1"; read -r a < /dev/tty || return 1
+  case "$a" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
+}
+
+uninstall_osu() {
+  local purge=0 yes=0 arg
+  for arg in "$@"; do
+    case "$arg" in --purge) purge=1 ;; -y|--yes) yes=1 ;; esac
+  done
+
+  info "Looking for osu! / osu!lazer installs in your home directory"
+  local -a targets=() data=() p
+  add() { for p in "$@"; do { [ -e "$p" ] || [ -L "$p" ]; } && targets+=("$p"); done; return 0; }
+  add_data() { for p in "$@"; do [ -e "$p" ] && data+=("$p"); done; return 0; }
+
+  shopt -s nullglob nocaseglob
+  # This installer + manual AppImage installs
+  add "$DATA_DIR/osu-lazer" "$BIN_DIR"/osu "$BIN_DIR"/osu-lazer* "$BIN_DIR"/osu.AppImage "$BIN_DIR"/osu\!*
+  add "$HOME/Applications"/osu*.AppImage "$HOME/.local/share/AppImage"/osu*.AppImage \
+      "$HOME/Downloads"/osu*.AppImage "$HOME/Desktop"/osu*.AppImage "$HOME"/osu*.AppImage
+  # Menu entries + icons (ours, AppImageLauncher/appimaged, flatpak exports)
+  add "$APPS_DIR"/osu*.desktop "$APPS_DIR"/appimagekit*osu*.desktop "$APPS_DIR"/sh.ppy.osu*.desktop \
+      "$HOME/Desktop"/osu*.desktop
+  while IFS= read -r -d '' p; do targets+=("$p"); done < <(
+    find "$DATA_DIR/icons" \( -iname 'osu-lazer*' -o -iname 'osu!*' -o -iname 'appimagekit*osu*' \) -print0 2>/dev/null)
+  # osu! stable via osu-winello / wine wrappers
+  add "$BIN_DIR"/osu-wine "$DATA_DIR/osuconfig" "$DATA_DIR/wineprefixes/osu-wineprefix"
+  add "$HOME/.cache"/osu*
+  # User data (beatmaps, skins, scores) - only with confirmation or --purge
+  add_data "$DATA_DIR/osu" "$HOME/.var/app/sh.ppy.osu" "$DATA_DIR/osu-wine"
+  shopt -u nullglob nocaseglob
+
+  # Flatpak (user)
+  local flat_user=0
+  if have flatpak && flatpak info --user sh.ppy.osu >/dev/null 2>&1; then flat_user=1; fi
+
+  if [ ${#targets[@]} -eq 0 ] && [ ${#data[@]} -eq 0 ] && [ $flat_user -eq 0 ]; then
+    ok "No osu! installs found in your home directory."
+  else
+    [ $flat_user -eq 1 ] && echo "  flatpak (user): sh.ppy.osu"
+    for p in "${targets[@]}"; do echo "  $p"; done
+    [ ${#data[@]} -gt 0 ] && { echo "  data (kept unless you say yes / --purge):"; for p in "${data[@]}"; do echo "    $p"; done; }
+
+    if [ $yes -eq 1 ] || ask_yn "Remove the installs listed above?"; then
+      pkill -x 'osu!' 2>/dev/null || true
+      pgrep -f 'osu\.AppImage' >/dev/null 2>&1 && pkill -f 'osu\.AppImage' 2>/dev/null || true
+      [ $flat_user -eq 1 ] && { flatpak uninstall --user -y sh.ppy.osu && ok "removed flatpak sh.ppy.osu" || warn "flatpak uninstall failed"; }
+      for p in "${targets[@]}"; do rm -rf -- "$p" && ok "removed $p" || warn "couldn't remove $p"; done
+      if [ ${#data[@]} -gt 0 ] && { [ $purge -eq 1 ] || ask_yn "Also delete osu! DATA (beatmaps, skins, scores)? This can't be undone."; }; then
+        for p in "${data[@]}"; do rm -rf -- "$p" && ok "removed $p" || warn "couldn't remove $p"; done
+      fi
+      refresh_menu
+    else
+      info "Nothing removed."
+    fi
+  fi
+
+  # System-wide installs need root - report only
+  local -a sys=()
+  for p in /usr/bin/osu-lazer /usr/bin/osu /usr/local/bin/osu /opt/osu* /opt/osu-lazer /usr/share/applications/osu*.desktop; do
+    [ -e "$p" ] && sys+=("$p")
+  done
+  have flatpak && flatpak info --system sh.ppy.osu >/dev/null 2>&1 && sys+=("flatpak (system): sh.ppy.osu")
+  have snap && snap list 2>/dev/null | grep -qi '^osu' && sys+=("snap: osu")
+  if [ ${#sys[@]} -gt 0 ]; then
+    warn "These are system-wide and need root to remove (use your package manager):"
+    for p in "${sys[@]}"; do echo "    $p" >&2; done
+  fi
+  return 0
 }
 
 # ---------- menu ----------
 menu() {
   local tty=/dev/tty choice
-  [ -r "$tty" ] || die "No terminal for the menu. Pass an option: steam | osu | both"
+  [ -r "$tty" ] || die "No terminal for the menu. Pass an option: steam | osu | osu-fallback | both | uninstall-osu"
   cat <<EOF
 
   Rootless game installer
   -----------------------
   1) Steam
   2) osu!
-  3) Both
+  3) osu! (fallback - no FUSE, use if osu! closes on launch)
+  4) Steam + osu!
+  5) Uninstall osu! (all osu!/lazer installs)
   q) Quit
 
 EOF
-  printf 'Choose [1/2/3/q]: '
+  printf 'Choose [1-5/q]: '
   read -r choice < "$tty"
   case "$choice" in
     1) install_steam ;;
-    2) install_osu ;;
-    3) install_steam; install_osu ;;
+    2) install_osu normal ;;
+    3) install_osu fallback ;;
+    4) install_steam; install_osu normal ;;
+    5) uninstall_osu; exit 0 ;;
     q|Q) exit 0 ;;
     *) die "Invalid choice: $choice" ;;
   esac
 }
 
 case "${1:-}" in
-  steam|1) install_steam ;;
-  osu|2)   install_osu ;;
-  both|3)  install_steam; install_osu ;;
-  "")      menu ;;
-  -h|--help) sed -n '2,10p' "$0" ;;
-  *) die "Unknown option: $1 (use steam | osu | both)" ;;
+  steam|1)                     install_steam ;;
+  osu|2)                       install_osu normal ;;
+  osu-fallback|osu-fall|3)     install_osu fallback ;;
+  both|4)                      install_steam; install_osu normal ;;
+  uninstall-osu|uninstall|5)   shift; uninstall_osu "$@"; exit 0 ;;
+  "")                          menu ;;
+  -h|--help)                   sed -n '2,13p' "$0" ;;
+  *) die "Unknown option: $1 (use steam | osu | osu-fallback | both | uninstall-osu)" ;;
 esac
 path_hint
