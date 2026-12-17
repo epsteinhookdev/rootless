@@ -157,13 +157,19 @@ install_osu() {
   download "$OSU_ICON_URL" "$ICON_DIR/osu-lazer.png" 2>/dev/null || warn "Icon download failed (harmless)."
 
   # Fall back to extract-and-run when FUSE isn't available (common without root)
-  cat > "$BIN_DIR/osu" <<EOF
-#!/usr/bin/env bash
-if ! command -v fusermount >/dev/null 2>&1 && ! command -v fusermount3 >/dev/null 2>&1; then
-  export APPIMAGE_EXTRACT_AND_RUN=1
-fi
-exec "$dir/osu.AppImage" "\$@"
+  { printf '#!/usr/bin/env bash\nAPPIMAGE="%s/osu.AppImage"\n' "$dir"
+    cat <<'EOF'
+# Use FUSE only if /dev/fuse, fusermount AND libfuse.so.2 all exist; otherwise extract-and-run.
+has_fuse2() {
+  [ -e /dev/fuse ] || return 1
+  command -v fusermount >/dev/null 2>&1 || command -v fusermount3 >/dev/null 2>&1 || return 1
+  { /sbin/ldconfig -p 2>/dev/null || ldconfig -p 2>/dev/null; } | grep -q 'libfuse\.so\.2' && return 0
+  ls /usr/lib*/libfuse.so.2* /lib*/libfuse.so.2* /usr/lib/*/libfuse.so.2* >/dev/null 2>&1
+}
+has_fuse2 || export APPIMAGE_EXTRACT_AND_RUN=1
+exec "$APPIMAGE" "$@"
 EOF
+  } > "$BIN_DIR/osu"
   chmod +x "$BIN_DIR/osu"
 
   cat > "$APPS_DIR/osu-lazer.desktop" <<EOF
