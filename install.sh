@@ -150,12 +150,34 @@ install_steam() {
 }
 
 # ---------- osu! ----------
+# AppImage needs glibc >= 2.34; on older distros use Flatpak (ships its own).
+old_glibc() {
+  local v; v="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')"
+  [ -n "$v" ] && [ "$(printf '%s\n2.34\n' "$v" | sort -V | head -n1)" != "2.34" ]
+}
+
+install_osu_flatpak() {
+  info "Old glibc: installing osu! via Flatpak (--user, unofficial Flathub package)"
+  flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+  flatpak install --user -y flathub sh.ppy.osu
+  printf '#!/usr/bin/env bash\nexec flatpak run sh.ppy.osu "$@"\n' > "$BIN_DIR/osu"
+  chmod +x "$BIN_DIR/osu"
+  # Flatpak adds its own menu entry; drop the AppImage one
+  rm -f "$APPS_DIR/osu-lazer.desktop"
+  rm -rf "$DATA_DIR/osu-lazer"
+  ok "osu! installed (Flatpak). Run: osu"
+}
+
 # install_osu [normal|fallback]
 #   normal   - runs the AppImage directly (needs FUSE 2)
 #   fallback - always uses extract-and-run (no FUSE needed, slower start)
 install_osu() {
   local mode="${1:-normal}"
   mkdirs
+  if old_glibc; then
+    have flatpak || die "glibc is older than 2.34 and Flatpak is missing; the osu! AppImage can't run here."
+    install_osu_flatpak; return
+  fi
   info "Installing osu!(lazer) AppImage ($mode mode)"
   local dir="$DATA_DIR/osu-lazer"
   mkdir -p "$dir"
